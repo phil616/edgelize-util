@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>workerd + HTTPKVDB Demo</title>
+    <link rel="stylesheet" href="./style.css">
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div>
+          <h1>workerd HTTPKVDB Demo</h1>
+          <p>独立前端验证 workerd 后端 API、HTTPKVDB 持久化、多用户和文章管理</p>
+        </div>
+        <div class="status" id="status">未登录</div>
+      </header>
+
+      <section class="panel api-panel">
+        <div class="panel-header">
+          <h2>后端 API</h2>
+          <button type="button" id="save-api-btn">保存并检查</button>
+        </div>
+        <label>
+          API 地址
+          <input id="api-base" value="http://127.0.0.1:8080" spellcheck="false">
+        </label>
+      </section>
+
+      <section class="grid">
+        <form class="panel" id="auth-form">
+          <h2>注册 / 登录</h2>
+          <label>
+            邮箱
+            <input name="email" type="email" value="alice@example.com" required>
+          </label>
+          <label>
+            名称
+            <input name="name" value="Alice">
+          </label>
+          <label>
+            密码
+            <input name="password" type="password" value="pass123" required>
+          </label>
+          <div class="actions">
+            <button type="button" id="register-btn">注册</button>
+            <button type="submit">登录</button>
+            <button type="button" id="logout-btn">退出</button>
+          </div>
+        </form>
+
+        <form class="panel" id="profile-form">
+          <h2>用户信息</h2>
+          <label>
+            用户 ID
+            <input name="id" readonly>
+          </label>
+          <label>
+            邮箱
+            <input name="email" type="email">
+          </label>
+          <label>
+            名称
+            <input name="name">
+          </label>
+          <label>
+            新密码
+            <input name="password" type="password" placeholder="留空则不修改">
+          </label>
+          <div class="actions">
+            <button type="submit">更新当前用户</button>
+            <button type="button" class="danger" id="delete-user-btn">删除当前用户</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="grid">
+        <form class="panel" id="article-form">
+          <h2>文章</h2>
+          <input name="id" type="hidden">
+          <label>
+            标题
+            <input name="title" placeholder="文章标题">
+          </label>
+          <label>
+            内容
+            <textarea name="body" rows="8" placeholder="文章内容"></textarea>
+          </label>
+          <div class="actions">
+            <button type="submit">保存文章</button>
+            <button type="button" id="reset-article-btn">新文章</button>
+          </div>
+        </form>
+
+        <div class="panel">
+          <div class="panel-header">
+            <h2>数据</h2>
+            <button type="button" id="refresh-btn">刷新</button>
+          </div>
+          <h3>用户列表</h3>
+          <div id="users" class="list"></div>
+          <h3>文章列表</h3>
+          <div id="articles" class="list"></div>
+        </div>
+      </section>
+
+      <section class="panel log-panel">
+        <div class="panel-header">
+          <h2>API 输出</h2>
+          <button type="button" id="health-btn">检查后端</button>
+        </div>
+        <pre id="output">{}</pre>
+      </section>
+    </main>
+    <script src="./app.js"></script>
+  </body>
+</html>

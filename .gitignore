@@ -1,0 +1,9 @@
+.workerd-*.log
+.httpkvdb-*.log
+.tmp-httpkvdb/
+.httpkvdb-userspace.json
+.codegraph/
+.cursor/
+.env
+*.env
+workerd

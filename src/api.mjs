@@ -1,0 +1,499 @@
+import {
+  createApp,
+  cors,
+  createHttpKvdb,
+  createKeyspace,
+  deleteOp,
+  object,
+  putOp,
+  requestId,
+  secureHeaders,
+  string,
+} from "./framework/index.mjs";
+
+const app = createApp({
+  title: "workerd HTTPKVDB Demo API",
+  version: "0.2.0",
+  description: "A raw workerd backend using Edge Mini Framework and HTTPKVDB persistence.",
+});
+const key = createKeyspace("edge-demo/v2");
+
+app.use(cors());
+app.use(requestId());
+app.use(secureHeaders());
+app.provide("kv", (context) => createHttpKvdb(context.env));
+app.provide("auth", resolveSession);
+app.docs();
+
+const RegisterBody = object({
+  email: string().trim().email().required().description("Unique login email"),
+  name: string().trim().min(1).max(80).required(),
+  password: string().min(1).required(),
+});
+
+const LoginBody = object({
+  email: string().trim().email().required(),
+  password: string().min(1).required(),
+});
+
+const UpdateUserBody = object({
+  email: string().trim().email(),
+  name: string().trim().max(80),
+  password: string(),
+});
+
+const ArticleBody = object({
+  title: string().trim().min(1).max(160).required(),
+  body: string().trim().min(1).max(10000).required(),
+});
+
+const loadKv = app.useProviders("kv");
+const requireAuth = app.useProviders("auth");
+const api = app.group("/api/v1", loadKv);
+const authed = api.group("", requireAuth);
+
+api.get("/health", { tags: ["system"], summary: "Check API and HTTPKVDB readiness" }, health);
+api.post("/auth/register", { tags: ["auth"], summary: "Register a user", body: RegisterBody }, register);
+api.post("/auth/login", { tags: ["auth"], summary: "Log in and create a session", body: LoginBody }, login);
+authed.post("/auth/logout", { tags: ["auth"], summary: "Delete current session" }, logout);
+authed.get("/session", { tags: ["auth"], summary: "Read current session user" }, getSession);
+
+authed.get("/users", { tags: ["users"], summary: "List users" }, listUsers);
+authed.get("/users/:id", { tags: ["users"], summary: "Get user by id" }, getUser);
+authed.put("/users/:id", { tags: ["users"], summary: "Update current user", body: UpdateUserBody }, updateUser);
+authed.delete("/users/:id", { tags: ["users"], summary: "Delete current user" }, deleteUser);
+
+authed.get("/articles", { tags: ["articles"], summary: "List articles" }, listArticles);
+authed.post("/articles", { tags: ["articles"], summary: "Create article", body: ArticleBody }, createArticle);
+authed.get("/articles/:id", { tags: ["articles"], summary: "Get article by id" }, getArticle);
+authed.put("/articles/:id", { tags: ["articles"], summary: "Update article", body: ArticleBody }, updateArticle);
+authed.delete("/articles/:id", { tags: ["articles"], summary: "Delete article" }, deleteArticle);
+
+export default app;
+
+async function resolveSession(context) {
+  const token = context.bearerToken();
+  if (!token) context.throw(401, "missing_token");
+
+  const kv = await context.resolve("kv");
+  const session = await kv.getJson(keySession(token));
+  if (!session) context.throw(401, "invalid_token");
+
+  const user = await kv.getJson(keyUser(session.user_id));
+  if (!user) context.throw(401, "invalid_session_user");
+
+  return { token, session, user };
+}
+
+async function health(context) {
+  const ready = await context.get("kv").ready();
+  return context.json({ ok: true, service: "api", framework: "edge-mini", httpkvdb: ready });
+}
+
+async function register(context) {
+  const kv = context.get("kv");
+  const input = await context.bindJson(RegisterBody);
+  const now = new Date().toISOString();
+  const email = input.email.toLowerCase();
+  const name = input.name;
+  const password = String(input.password || "");
+
+  const emailIndexKey = keyEmail(email);
+  const existing = await kv.getJson(emailIndexKey);
+  if (existing) context.throw(409, "email_exists");
+
+  const user = {
+    id: createId("u"),
+    email,
+    name,
+    role: "user",
+    password_md5: md5(password),
+    created_at: now,
+    updated_at: now,
+  };
+
+  const users = await readIdList(kv, keyUsersList());
+  users.push(user.id);
+
+  await kv.transaction([
+    putOp(keyUser(user.id), user),
+    putOp(emailIndexKey, { user_id: user.id }),
+    putOp(keyUsersList(), uniqueList(users)),
+  ]);
+
+  return context.json({ user: publicUser(user) }, 201);
+}
+
+async function login(context) {
+  const kv = context.get("kv");
+  const input = await context.bindJson(LoginBody);
+  const email = input.email.toLowerCase();
+  const passwordMd5 = md5(String(input.password || ""));
+  const index = email ? await kv.getJson(keyEmail(email)) : null;
+  if (!index) context.throw(401, "invalid_credentials");
+
+  const user = await kv.getJson(keyUser(index.user_id));
+  if (!user || user.password_md5 !== passwordMd5) {
+    context.throw(401, "invalid_credentials");
+  }
+
+  const token = createToken();
+  const session = {
+    token,
+    user_id: user.id,
+    created_at: new Date().toISOString(),
+  };
+  await kv.putJson(keySession(token), session);
+  return context.json({ token, user: publicUser(user) });
+}
+
+async function logout(context) {
+  await context.get("kv").delete(keySession(context.get("auth").token), { missingOk: true });
+  return context.json({ ok: true });
+}
+
+async function getSession(context) {
+  return context.json({ user: publicUser(context.get("auth").user) });
+}
+
+async function listUsers(context) {
+  const kv = context.get("kv");
+  const ids = await readIdList(kv, keyUsersList());
+  const users = await Promise.all(ids.map((id) => kv.getJson(keyUser(id))));
+  return context.json({ users: users.filter(Boolean).map(publicUser) });
+}
+
+async function getUser(context) {
+  const kv = context.get("kv");
+  const id = context.param("id");
+  const user = await kv.getJson(keyUser(id));
+  if (!user) context.throw(404, "user_not_found");
+  return context.json({ user: publicUser(user) });
+}
+
+async function updateUser(context) {
+  const kv = context.get("kv");
+  const input = await context.bindJson(UpdateUserBody);
+  const id = context.param("id");
+  const auth = context.get("auth");
+  if (auth.user.id !== id) context.throw(403, "only_self_update_allowed");
+
+  const user = await kv.getJson(keyUser(id));
+  if (!user) context.throw(404, "user_not_found");
+
+  const now = new Date().toISOString();
+  const next = { ...user, updated_at: now };
+  const ops = [];
+
+  if (input.name !== undefined) next.name = input.name;
+  if (input.password !== undefined && String(input.password).length > 0) {
+    next.password_md5 = md5(String(input.password));
+  }
+  if (input.email !== undefined) {
+    const newEmail = input.email.toLowerCase();
+    if (newEmail !== user.email) {
+      const newIndex = await kv.getJson(keyEmail(newEmail));
+      if (newIndex && newIndex.user_id !== id) context.throw(409, "email_exists");
+      ops.push(deleteOp(keyEmail(user.email)));
+      ops.push(putOp(keyEmail(newEmail), { user_id: id }));
+      next.email = newEmail;
+    }
+  }
+
+  if (!next.name) context.throw(400, "name_required");
+  ops.unshift(putOp(keyUser(id), next));
+  await kv.transaction(ops);
+  return context.json({ user: publicUser(next) });
+}
+
+async function deleteUser(context) {
+  const kv = context.get("kv");
+  const id = context.param("id");
+  const auth = context.get("auth");
+  if (auth.user.id !== id) context.throw(403, "only_self_delete_allowed");
+
+  const user = await kv.getJson(keyUser(id));
+  if (!user) context.throw(404, "user_not_found");
+
+  const users = (await readIdList(kv, keyUsersList())).filter((value) => value !== id);
+  await kv.transaction([
+    deleteOp(keyUser(id)),
+    deleteOp(keyEmail(user.email)),
+    deleteOp(keySession(auth.token)),
+    putOp(keyUsersList(), users),
+  ]);
+  return context.noContent();
+}
+
+async function createArticle(context) {
+  const kv = context.get("kv");
+  const input = await context.bindJson(ArticleBody);
+  const auth = context.get("auth");
+  const title = input.title;
+  const body = input.body;
+
+  const now = new Date().toISOString();
+  const article = {
+    id: createId("a"),
+    author_id: auth.user.id,
+    title,
+    body,
+    created_at: now,
+    updated_at: now,
+  };
+
+  const articles = await readIdList(kv, keyArticlesList());
+  articles.unshift(article.id);
+
+  await kv.transaction([
+    putOp(keyArticle(article.id), article),
+    putOp(keyArticlesList(), uniqueList(articles)),
+  ]);
+
+  return context.json({ article: withAuthor(article, auth.user) }, 201);
+}
+
+async function listArticles(context) {
+  const kv = context.get("kv");
+  const ids = await readIdList(kv, keyArticlesList());
+  const articles = (await Promise.all(ids.map((id) => kv.getJson(keyArticle(id))))).filter(Boolean);
+  const users = new Map();
+  for (const article of articles) {
+    if (!users.has(article.author_id)) users.set(article.author_id, await kv.getJson(keyUser(article.author_id)));
+  }
+  return context.json({ articles: articles.map((article) => withAuthor(article, users.get(article.author_id))) });
+}
+
+async function getArticle(context) {
+  const kv = context.get("kv");
+  const id = context.param("id");
+  const article = await kv.getJson(keyArticle(id));
+  if (!article) context.throw(404, "article_not_found");
+  const author = await kv.getJson(keyUser(article.author_id));
+  return context.json({ article: withAuthor(article, author) });
+}
+
+async function updateArticle(context) {
+  const kv = context.get("kv");
+  const input = await context.bindJson(ArticleBody);
+  const id = context.param("id");
+  const auth = context.get("auth");
+  const article = await kv.getJson(keyArticle(id));
+  if (!article) context.throw(404, "article_not_found");
+  if (article.author_id !== auth.user.id) context.throw(403, "only_author_update_allowed");
+
+  const next = {
+    ...article,
+    title: input.title,
+    body: input.body,
+    updated_at: new Date().toISOString(),
+  };
+  if (!next.title || !next.body) context.throw(400, "title_body_required");
+
+  await kv.putJson(keyArticle(id), next);
+  return context.json({ article: withAuthor(next, auth.user) });
+}
+
+async function deleteArticle(context) {
+  const kv = context.get("kv");
+  const id = context.param("id");
+  const auth = context.get("auth");
+  const article = await kv.getJson(keyArticle(id));
+  if (!article) context.throw(404, "article_not_found");
+  if (article.author_id !== auth.user.id) context.throw(403, "only_author_delete_allowed");
+
+  const articles = (await readIdList(kv, keyArticlesList())).filter((value) => value !== id);
+  await kv.transaction([
+    deleteOp(keyArticle(id)),
+    putOp(keyArticlesList(), articles),
+  ]);
+  return context.noContent();
+}
+
+async function readIdList(kv, key) {
+  const list = await kv.getJson(key);
+  return Array.isArray(list) ? list.filter((value) => typeof value === "string") : [];
+}
+
+function publicUser(user) {
+  const { password_md5, ...safe } = user;
+  return safe;
+}
+
+function withAuthor(article, author) {
+  return {
+    ...article,
+    author: author ? publicUser(author) : null,
+  };
+}
+
+function keyUser(id) {
+  return key("users", id);
+}
+
+function keyEmail(email) {
+  return key("index", "users", "email", email);
+}
+
+function keySession(token) {
+  return key("sessions", token);
+}
+
+function keyArticle(id) {
+  return key("articles", id);
+}
+
+function keyUsersList() {
+  return key("meta", "users");
+}
+
+function keyArticlesList() {
+  return key("meta", "articles");
+}
+
+function uniqueList(values) {
+  return Array.from(new Set(values));
+}
+
+function createId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${randomHex(6)}`;
+}
+
+function createToken() {
+  return `${Date.now().toString(36)}_${randomHex(24)}`;
+}
+
+function randomHex(byteLength) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function md5(input) {
+  const bytes = md5Bytes(unescape(encodeURIComponent(input)));
+  return bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function md5Bytes(input) {
+  function add32(a, b) {
+    return (a + b) & 0xffffffff;
+  }
+  function cmn(q, a, b, x, s, t) {
+    a = add32(add32(a, q), add32(x, t));
+    return add32((a << s) | (a >>> (32 - s)), b);
+  }
+  function ff(a, b, c, d, x, s, t) {
+    return cmn((b & c) | (~b & d), a, b, x, s, t);
+  }
+  function gg(a, b, c, d, x, s, t) {
+    return cmn((b & d) | (c & ~d), a, b, x, s, t);
+  }
+  function hh(a, b, c, d, x, s, t) {
+    return cmn(b ^ c ^ d, a, b, x, s, t);
+  }
+  function ii(a, b, c, d, x, s, t) {
+    return cmn(c ^ (b | ~d), a, b, x, s, t);
+  }
+  function md5cycle(state, block) {
+    let [a, b, c, d] = state;
+    a = ff(a, b, c, d, block[0], 7, -680876936);
+    d = ff(d, a, b, c, block[1], 12, -389564586);
+    c = ff(c, d, a, b, block[2], 17, 606105819);
+    b = ff(b, c, d, a, block[3], 22, -1044525330);
+    a = ff(a, b, c, d, block[4], 7, -176418897);
+    d = ff(d, a, b, c, block[5], 12, 1200080426);
+    c = ff(c, d, a, b, block[6], 17, -1473231341);
+    b = ff(b, c, d, a, block[7], 22, -45705983);
+    a = ff(a, b, c, d, block[8], 7, 1770035416);
+    d = ff(d, a, b, c, block[9], 12, -1958414417);
+    c = ff(c, d, a, b, block[10], 17, -42063);
+    b = ff(b, c, d, a, block[11], 22, -1990404162);
+    a = ff(a, b, c, d, block[12], 7, 1804603682);
+    d = ff(d, a, b, c, block[13], 12, -40341101);
+    c = ff(c, d, a, b, block[14], 17, -1502002290);
+    b = ff(b, c, d, a, block[15], 22, 1236535329);
+    a = gg(a, b, c, d, block[1], 5, -165796510);
+    d = gg(d, a, b, c, block[6], 9, -1069501632);
+    c = gg(c, d, a, b, block[11], 14, 643717713);
+    b = gg(b, c, d, a, block[0], 20, -373897302);
+    a = gg(a, b, c, d, block[5], 5, -701558691);
+    d = gg(d, a, b, c, block[10], 9, 38016083);
+    c = gg(c, d, a, b, block[15], 14, -660478335);
+    b = gg(b, c, d, a, block[4], 20, -405537848);
+    a = gg(a, b, c, d, block[9], 5, 568446438);
+    d = gg(d, a, b, c, block[14], 9, -1019803690);
+    c = gg(c, d, a, b, block[3], 14, -187363961);
+    b = gg(b, c, d, a, block[8], 20, 1163531501);
+    a = gg(a, b, c, d, block[13], 5, -1444681467);
+    d = gg(d, a, b, c, block[2], 9, -51403784);
+    c = gg(c, d, a, b, block[7], 14, 1735328473);
+    b = gg(b, c, d, a, block[12], 20, -1926607734);
+    a = hh(a, b, c, d, block[5], 4, -378558);
+    d = hh(d, a, b, c, block[8], 11, -2022574463);
+    c = hh(c, d, a, b, block[11], 16, 1839030562);
+    b = hh(b, c, d, a, block[14], 23, -35309556);
+    a = hh(a, b, c, d, block[1], 4, -1530992060);
+    d = hh(d, a, b, c, block[4], 11, 1272893353);
+    c = hh(c, d, a, b, block[7], 16, -155497632);
+    b = hh(b, c, d, a, block[10], 23, -1094730640);
+    a = hh(a, b, c, d, block[13], 4, 681279174);
+    d = hh(d, a, b, c, block[0], 11, -358537222);
+    c = hh(c, d, a, b, block[3], 16, -722521979);
+    b = hh(b, c, d, a, block[6], 23, 76029189);
+    a = hh(a, b, c, d, block[9], 4, -640364487);
+    d = hh(d, a, b, c, block[12], 11, -421815835);
+    c = hh(c, d, a, b, block[15], 16, 530742520);
+    b = hh(b, c, d, a, block[2], 23, -995338651);
+    a = ii(a, b, c, d, block[0], 6, -198630844);
+    d = ii(d, a, b, c, block[7], 10, 1126891415);
+    c = ii(c, d, a, b, block[14], 15, -1416354905);
+    b = ii(b, c, d, a, block[5], 21, -57434055);
+    a = ii(a, b, c, d, block[12], 6, 1700485571);
+    d = ii(d, a, b, c, block[3], 10, -1894986606);
+    c = ii(c, d, a, b, block[10], 15, -1051523);
+    b = ii(b, c, d, a, block[1], 21, -2054922799);
+    a = ii(a, b, c, d, block[8], 6, 1873313359);
+    d = ii(d, a, b, c, block[15], 10, -30611744);
+    c = ii(c, d, a, b, block[6], 15, -1560198380);
+    b = ii(b, c, d, a, block[13], 21, 1309151649);
+    a = ii(a, b, c, d, block[4], 6, -145523070);
+    d = ii(d, a, b, c, block[11], 10, -1120210379);
+    c = ii(c, d, a, b, block[2], 15, 718787259);
+    b = ii(b, c, d, a, block[9], 21, -343485551);
+    state[0] = add32(a, state[0]);
+    state[1] = add32(b, state[1]);
+    state[2] = add32(c, state[2]);
+    state[3] = add32(d, state[3]);
+  }
+  function md5blk(str) {
+    const block = [];
+    for (let i = 0; i < 64; i += 4) {
+      block[i >> 2] = str.charCodeAt(i) + (str.charCodeAt(i + 1) << 8) + (str.charCodeAt(i + 2) << 16) + (str.charCodeAt(i + 3) << 24);
+    }
+    return block;
+  }
+  const state = [1732584193, -271733879, -1732584194, 271733878];
+  let i;
+  for (i = 64; i <= input.length; i += 64) {
+    md5cycle(state, md5blk(input.substring(i - 64, i)));
+  }
+  input = input.substring(i - 64);
+  const tail = new Array(16).fill(0);
+  for (i = 0; i < input.length; i += 1) {
+    tail[i >> 2] |= input.charCodeAt(i) << ((i % 4) << 3);
+  }
+  tail[i >> 2] |= 0x80 << ((i % 4) << 3);
+  if (i > 55) {
+    md5cycle(state, tail);
+    tail.fill(0);
+  }
+  tail[14] = input.length * 8;
+  md5cycle(state, tail);
+  const bytes = [];
+  for (const value of state) {
+    for (let j = 0; j < 4; j += 1) {
+      bytes.push((value >> (j * 8)) & 0xff);
+    }
+  }
+  return bytes;
+}
