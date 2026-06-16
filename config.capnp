@@ -11,14 +11,7 @@ const config :Workerd.Config = (
 
 const apiWorker :Workerd.Worker = (
   modules = [
-    (name = "api.mjs", esModule = embed "src/api.mjs"),
-    (name = "framework/index.mjs", esModule = embed "src/framework/index.mjs"),
-    (name = "framework/core.mjs", esModule = embed "src/framework/core.mjs"),
-    (name = "framework/cors.mjs", esModule = embed "src/framework/cors.mjs"),
-    (name = "framework/httpkvdb.mjs", esModule = embed "src/framework/httpkvdb.mjs"),
-    (name = "framework/schema.mjs", esModule = embed "src/framework/schema.mjs"),
-    (name = "framework/openapi.mjs", esModule = embed "src/framework/openapi.mjs"),
-    (name = "framework/middleware.mjs", esModule = embed "src/framework/middleware.mjs"),
+    (name = "api.mjs", esModule = embed "dist/api.mjs"),
   ],
   compatibilityDate = "2026-06-15",
   bindings = [

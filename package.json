@@ -1,0 +1,35 @@
+{
+  "name": "edgelize-app",
+  "version": "1.0.0",
+  "description": "一个基于 `workerd` 边缘运行时的原始演示应用。前端为纯 HTML/CSS/JS，与后端分离运行。所有后端业务逻辑均以边缘风格的 JavaScript 运行在 `workerd` 中。",
+  "main": "dist/api.mjs",
+  "directories": {
+    "doc": "docs"
+  },
+  "scripts": {
+    "build": "esbuild src/api.mjs --bundle --format=esm --platform=browser --target=es2022 --outfile=dist/api.mjs",
+    "check": "node --check src/api.mjs && node --check src/lib/httpkvdb.mjs",
+    "test": "npm run check && npm run build"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil616/edgelize-util.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/phil616/edgelize-util/issues"
+  },
+  "homepage": "https://github.com/phil616/edgelize-util#readme",
+  "dependencies": {
+    "@hono/zod-openapi": "^1.4.0",
+    "@hono/zod-validator": "^0.8.0",
+    "hono": "^4.12.25",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1"
+  }
+}

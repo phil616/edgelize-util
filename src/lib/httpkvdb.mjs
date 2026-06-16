@@ -1,6 +1,13 @@
-import { HttpError } from "./core.mjs";
-
 const JSON_TYPE = "application/json";
+
+export class HttpKvdbError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.name = "HttpKvdbError";
+    this.status = status;
+    this.code = code;
+  }
+}
 
 export function createHttpKvdb(env, options = {}) {
   return new HttpKvdb(env, options);
@@ -117,7 +124,7 @@ class HttpKvdb {
 
   fetch(path, init = {}) {
     if (!this.apiKey || !this.userspace || (!this.baseUrl && !this.service)) {
-      throw new HttpError(500, "httpkvdb_not_configured");
+      throw new HttpKvdbError(500, "httpkvdb_not_configured");
     }
     const headers = new Headers(init.headers || {});
     headers.set("APIKey", this.apiKey);

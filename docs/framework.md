@@ -1,233 +1,132 @@
-# Edge Mini Framework
+# Hono + Zod on raw workerd
 
-`src/framework/` is a small reusable JavaScript framework for raw `workerd` backends. It keeps the Worker entrypoint as an ES module `fetch(request, env, ctx)` handler and uses Web Platform APIs only.
+The backend uses the mature Hono ecosystem directly:
 
-## Basic app
+- `hono` for routing, middleware, context, CORS, request id, and secure headers.
+- `zod` and `@hono/zod-openapi` for request validation and OpenAPI generation.
+- `esbuild` for bundling npm dependencies into one ES module that raw `workerd` can embed.
+- `src/lib/httpkvdb.mjs` for project-specific HTTPKVDB persistence.
+
+Raw `workerd` does not resolve npm packages by itself. The source Worker imports npm packages, then `npm run build` bundles everything into `dist/api.mjs`. `config.capnp` embeds that bundled file.
+
+## Build, Check, and Run
+
+```bash
+npm install
+npm run build
+npm test
+./run-workerd.sh
+```
+
+`npm test` runs `node --check` for `src/api.mjs` and `src/lib/httpkvdb.mjs`, then builds `dist/api.mjs`. `run-workerd.sh` requires `.httpkvdb.env`, loads it with shell export semantics, runs `npm run build`, then starts:
+
+```bash
+./workerd serve config.capnp
+```
+
+## Worker Entry
 
 ```js
-import { createApp, cors, requestId, secureHeaders } from "./framework/index.mjs";
+import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { secureHeaders } from "hono/secure-headers";
 
-const app = createApp({
-  title: "Demo API",
-  version: "0.1.0",
+const app = new OpenAPIHono({
+  defaultHook(result, c) {
+    if (!result.success) {
+      return c.json({ error: "validation_error" }, 422);
+    }
+  },
 });
 
-app.use(cors());
-app.use(requestId());
-app.use(secureHeaders());
-
-app.get("/api/v1/health", (c) => {
-  return c.json({ ok: true });
-});
-
-app.docs();
+app.use("*", cors());
+app.use("*", requestId());
+app.use("*", secureHeaders());
+app.use("/api/v1/*", loadKv);
+app.use("/api/v1/auth/logout", requireAuth);
+app.use("/api/v1/session", requireAuth);
+app.use("/api/v1/users", requireAuth);
+app.use("/api/v1/users/*", requireAuth);
+app.use("/api/v1/articles", requireAuth);
+app.use("/api/v1/articles/*", requireAuth);
 
 export default app;
 ```
 
-Register every imported framework module in `config.capnp`:
+`GET /api/v1/health`, `POST /api/v1/auth/register`, and `POST /api/v1/auth/login` are public. Session, user, and article routes require `Authorization: Bearer <token>`.
 
-```capnp
-modules = [
-  (name = "api.mjs", esModule = embed "src/api.mjs"),
-  (name = "framework/index.mjs", esModule = embed "src/framework/index.mjs"),
-  (name = "framework/core.mjs", esModule = embed "src/framework/core.mjs"),
-  (name = "framework/cors.mjs", esModule = embed "src/framework/cors.mjs"),
-  (name = "framework/httpkvdb.mjs", esModule = embed "src/framework/httpkvdb.mjs"),
-  (name = "framework/schema.mjs", esModule = embed "src/framework/schema.mjs"),
-  (name = "framework/openapi.mjs", esModule = embed "src/framework/openapi.mjs"),
-  (name = "framework/middleware.mjs", esModule = embed "src/framework/middleware.mjs"),
-]
-```
+## Zod OpenAPI Routes
 
-## Routing, Groups, and Middleware
+Routes are declared through the local `registerRoute()` helper, which wraps `createRoute()` and registers the handler with `app.openapi()`.
 
 ```js
-app.use(async (c, next) => {
-  c.state.startedAt = Date.now();
-  return next();
+const LoginBody = z.object({
+  email: z.string().trim().email(),
+  password: z.string().min(1),
 });
 
-const api = app.group("/api/v1");
-const authed = api.group("", requireSession);
+const loginRoute = createRoute({
+  method: "post",
+  path: "/api/v1/auth/login",
+  request: {
+    body: {
+      required: true,
+      content: { "application/json": { schema: LoginBody } },
+    },
+  },
+  responses: {
+    200: {
+      description: "OK",
+      content: {
+        "application/json": {
+          schema: z.object({ token: z.string() }),
+        },
+      },
+    },
+  },
+});
 
-authed.get("/users/:id", { tags: ["users"], summary: "Get user" }, async (c) => {
-  return c.json({ id: c.param("id"), user: c.get("auth").user });
+app.openapi(loginRoute, async (c) => {
+  const input = c.req.valid("json");
+  return c.json({ token: "..." }, 200);
 });
 ```
 
-Supported route methods are `get`, `post`, `put`, `patch`, `delete`, and `options`. Paths support static segments and `:params`. Missing paths return `{ "error": "not_found" }` with status `404`; known paths with the wrong method return `405`.
+The real code centralizes common error responses in `responseSpec()`. Validation errors return `422` with `{ error: "validation_error", details: [...] }`; thrown `ApiError` values become `{ error: code }` with the matching status.
 
-`group(prefix, ...middleware)` works like Gin route groups or FastAPI routers: the prefix and middleware are applied to routes registered under that group. Root `app.use()` middleware runs once per request; group middleware only runs for matching group routes.
-
-Handlers receive a context object:
+Path parameters use OpenAPI style:
 
 ```text
-c.req        Request
-c.env        workerd env bindings
-c.ctx        workerd execution context
-c.url        URL
-c.params     route parameters
-c.query      URLSearchParams
-c.state      per-request mutable state
-c.readJson() validates and parses JSON
-c.bindJson(schema) parses and validates JSON
-c.bearerToken() returns Authorization bearer token
-c.param()    route parameter helper
-c.queryValue() query helper
-c.header()   request header helper
-c.set()/get() state helpers
-c.resolve()  dependency provider helper
-c.json()     JSON response with no-store cache header
-c.text()     text response
-c.html()     HTML response
-c.noContent() 204 response
-c.throw()    throws an HTTP error
+/api/v1/users/{id}
 ```
 
-## Dependencies
-
-Providers are named async functions that can be resolved once per request and cached in `c.state`.
+Handlers read validated params with:
 
 ```js
-app.provide("kv", (c) => createHttpKvdb(c.env));
-app.provide("auth", async (c) => {
-  const token = c.bearerToken();
-  if (!token) c.throw(401, "missing_token");
-  return { token };
-});
-
-const loadKv = app.useProviders("kv");
-const requireAuth = app.useProviders("auth");
-
-const api = app.group("/api/v1", loadKv);
-const authed = api.group("", requireAuth);
+const { id } = c.req.valid("param");
 ```
 
-Inside handlers:
+## HTTPKVDB Helper
+
+Hono and Zod do not provide persistence. The app keeps a small helper in `src/lib/httpkvdb.mjs`.
 
 ```js
-const kv = c.get("kv");
-const auth = await c.resolve("auth");
-```
+import { createHttpKvdb, createKeyspace, putOp } from "./lib/httpkvdb.mjs";
 
-## Schema Binding
+const key = createKeyspace("edge-demo/v2");
 
-The built-in schema helpers are deliberately small: they validate JSON shape and generate OpenAPI schemas.
-
-```js
-import { object, string, number, boolean, array } from "./framework/index.mjs";
-
-const UserBody = object({
-  email: string().trim().email().required(),
-  name: string().trim().min(1).max(80).required(),
-  age: number().integer().min(0),
-  admin: boolean().default(false),
-  tags: array(string().trim()),
-});
-
-app.post("/api/v1/users", { body: UserBody }, async (c) => {
-  const input = await c.bindJson(UserBody);
-  return c.json({ input }, 201);
-});
-```
-
-Validation errors return:
-
-```json
-{
-  "error": "validation_error",
-  "details": [
-    { "path": "$.email", "code": "invalid_email" }
-  ]
-}
-```
-
-Available string rules: `trim()`, `email()`, `min(n)`, `max(n)`, `required()`, `optional()`, `default(value)`, `description(text)`, `example(value)`.
-
-## OpenAPI and Docs
-
-Enable docs:
-
-```js
-app.docs();
-```
-
-This registers:
-
-```text
-GET /docs
-GET /openapi.json
-```
-
-Route metadata is used for generated OpenAPI:
-
-```js
-api.post("/auth/login", {
-  tags: ["auth"],
-  summary: "Log in",
-  body: LoginBody,
-}, login);
-```
-
-Use `{ includeInOpenApi: false }` to hide internal routes.
-
-## Errors and CORS
-
-Use `c.throw(status, code, details?)` for expected API failures:
-
-```js
-if (!token) c.throw(401, "missing_token");
-```
-
-The default error response is:
-
-```json
-{ "error": "missing_token" }
-```
-
-Unexpected errors are logged without request secrets and return:
-
-```json
-{ "error": "internal_error" }
-```
-
-`cors()` handles preflight `OPTIONS` and adds:
-
-```text
-Access-Control-Allow-Origin: *
-Access-Control-Allow-Methods: GET,POST,PUT,PATCH,DELETE,OPTIONS
-Access-Control-Allow-Headers: Authorization, Content-Type
-```
-
-Additional built-in middleware:
-
-```js
-app.use(requestId());      // adds x-request-id
-app.use(secureHeaders());  // adds basic safe response headers
-app.use(logger());         // concise method/path/status/timing logs
-```
-
-## HTTPKVDB helper
-
-```js
-import { createHttpKvdb, createKeyspace, putOp, deleteOp } from "./framework/index.mjs";
-
-const key = createKeyspace("my-app/v1");
-
-app.use(async (c, next) => {
+app.use("/api/v1/*", async (c, next) => {
   c.set("kv", createHttpKvdb(c.env));
-  return next();
+  await next();
 });
 
-app.post("/api/v1/users", async (c) => {
-  const input = await c.bindJson(UserBody);
-  const user = { id: "u_1", email: input.email };
-  await c.get("kv").transaction([
-    putOp(key("users", user.id), user),
-    putOp(key("index", "users", "email", user.email), { user_id: user.id }),
+app.openapi(route, async (c) => {
+  const kv = c.get("kv");
+  await kv.transaction([
+    putOp(key("users", "u_1"), { id: "u_1" }),
   ]);
-  return c.json({ user }, 201);
+  return c.json({ ok: true }, 201);
 });
 ```
 
@@ -241,6 +140,26 @@ HTTPKVDB_API_KEY
 HTTPKVDB_USERSPACE
 ```
 
-Structured values are written as `application/json`. Multi-key invariants should use `kv.transaction()`; HTTPKVDB does not provide SQL, joins, range scans, or automatic indexes.
+`HTTPKVDB_URL` points at the external HTTPKVDB API. If no base URL is provided but a `HTTPKVDB` service binding exists, the helper can call that service binding instead. `APIKEY`/`HTTPKVDB_API_KEY` and `USERSPACE`/`HTTPKVDB_USERSPACE` are aliases so local env files and deployed bindings can use either naming style.
 
-`createKeyspace()` joins path-like key segments. The HTTPKVDB client URL-encodes the final key at the HTTP boundary, so do not pre-encode segments unless your application deliberately wants percent-encoded bytes in the stored key.
+Structured records are written as `application/json`. Multi-key invariants use HTTPKVDB transactions. The app stores its data below `edge-demo/v2`:
+
+```text
+edge-demo/v2/users/{user_id}
+edge-demo/v2/index/users/email/{email}
+edge-demo/v2/sessions/{token}
+edge-demo/v2/articles/{article_id}
+edge-demo/v2/meta/users
+edge-demo/v2/meta/articles
+```
+
+## Generated Docs
+
+The app exposes:
+
+```text
+GET /docs
+GET /openapi.json
+```
+
+`/openapi.json` is generated by `@hono/zod-openapi` from route declarations and Zod schemas. `/docs` is a small local HTML page that fetches the generated document, lists operations, and prints the raw OpenAPI JSON.

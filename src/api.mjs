@@ -1,98 +1,271 @@
-import {
-  createApp,
-  cors,
-  createHttpKvdb,
-  createKeyspace,
-  deleteOp,
-  object,
-  putOp,
-  requestId,
-  secureHeaders,
-  string,
-} from "./framework/index.mjs";
+import { createRoute, OpenAPIHono, z } from "@hono/zod-openapi";
+import { cors } from "hono/cors";
+import { requestId } from "hono/request-id";
+import { secureHeaders } from "hono/secure-headers";
+import { createHttpKvdb, createKeyspace, deleteOp, putOp } from "./lib/httpkvdb.mjs";
 
-const app = createApp({
-  title: "workerd HTTPKVDB Demo API",
-  version: "0.2.0",
-  description: "A raw workerd backend using Edge Mini Framework and HTTPKVDB persistence.",
-});
 const key = createKeyspace("edge-demo/v2");
 
-app.use(cors());
-app.use(requestId());
-app.use(secureHeaders());
-app.provide("kv", (context) => createHttpKvdb(context.env));
-app.provide("auth", resolveSession);
-app.docs();
-
-const RegisterBody = object({
-  email: string().trim().email().required().description("Unique login email"),
-  name: string().trim().min(1).max(80).required(),
-  password: string().min(1).required(),
+const ErrorResponse = z.object({
+  error: z.string().openapi({ example: "validation_error" }),
+  details: z.array(z.object({ path: z.string(), code: z.string() })).optional(),
 });
 
-const LoginBody = object({
-  email: string().trim().email().required(),
-  password: string().min(1).required(),
+const PublicUser = z.object({
+  id: z.string(),
+  email: z.string().email(),
+  name: z.string(),
+  role: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+}).openapi("PublicUser");
+
+const Article = z.object({
+  id: z.string(),
+  author_id: z.string(),
+  title: z.string(),
+  body: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  author: PublicUser.nullable(),
+}).openapi("Article");
+
+const RegisterBody = z.object({
+  email: z.string().trim().email().openapi({ example: "alice@example.com" }),
+  name: z.string().trim().min(1).max(80).openapi({ example: "Alice" }),
+  password: z.string().min(1).openapi({ example: "pass123" }),
 });
 
-const UpdateUserBody = object({
-  email: string().trim().email(),
-  name: string().trim().max(80),
-  password: string(),
+const LoginBody = z.object({
+  email: z.string().trim().email().openapi({ example: "alice@example.com" }),
+  password: z.string().min(1).openapi({ example: "pass123" }),
 });
 
-const ArticleBody = object({
-  title: string().trim().min(1).max(160).required(),
-  body: string().trim().min(1).max(10000).required(),
+const UpdateUserBody = z.object({
+  email: z.string().trim().email().optional(),
+  name: z.string().trim().max(80).optional(),
+  password: z.string().optional(),
 });
 
-const loadKv = app.useProviders("kv");
-const requireAuth = app.useProviders("auth");
-const api = app.group("/api/v1", loadKv);
-const authed = api.group("", requireAuth);
+const ArticleBody = z.object({
+  title: z.string().trim().min(1).max(160),
+  body: z.string().trim().min(1).max(10000),
+});
 
-api.get("/health", { tags: ["system"], summary: "Check API and HTTPKVDB readiness" }, health);
-api.post("/auth/register", { tags: ["auth"], summary: "Register a user", body: RegisterBody }, register);
-api.post("/auth/login", { tags: ["auth"], summary: "Log in and create a session", body: LoginBody }, login);
-authed.post("/auth/logout", { tags: ["auth"], summary: "Delete current session" }, logout);
-authed.get("/session", { tags: ["auth"], summary: "Read current session user" }, getSession);
+const IdParam = z.object({
+  id: z.string().min(1).openapi({
+    param: { name: "id", in: "path" },
+    example: "u_example",
+  }),
+});
 
-authed.get("/users", { tags: ["users"], summary: "List users" }, listUsers);
-authed.get("/users/:id", { tags: ["users"], summary: "Get user by id" }, getUser);
-authed.put("/users/:id", { tags: ["users"], summary: "Update current user", body: UpdateUserBody }, updateUser);
-authed.delete("/users/:id", { tags: ["users"], summary: "Delete current user" }, deleteUser);
+const app = new OpenAPIHono({
+  defaultHook(result, c) {
+    if (!result.success) {
+      return c.json({ error: "validation_error", details: formatZodErrors(result.error) }, 422);
+    }
+  },
+});
 
-authed.get("/articles", { tags: ["articles"], summary: "List articles" }, listArticles);
-authed.post("/articles", { tags: ["articles"], summary: "Create article", body: ArticleBody }, createArticle);
-authed.get("/articles/:id", { tags: ["articles"], summary: "Get article by id" }, getArticle);
-authed.put("/articles/:id", { tags: ["articles"], summary: "Update article", body: ArticleBody }, updateArticle);
-authed.delete("/articles/:id", { tags: ["articles"], summary: "Delete article" }, deleteArticle);
+app.use("*", cors({
+  origin: "*",
+  allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowHeaders: ["Authorization", "Content-Type"],
+  maxAge: 86400,
+}));
+app.use("*", requestId());
+app.use("*", secureHeaders());
+app.use("/api/v1/*", loadKv);
+app.use("/api/v1/auth/logout", requireAuth);
+app.use("/api/v1/session", requireAuth);
+app.use("/api/v1/users", requireAuth);
+app.use("/api/v1/users/*", requireAuth);
+app.use("/api/v1/articles/*", requireAuth);
+app.use("/api/v1/articles", requireAuth);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/health",
+  tags: ["system"],
+  summary: "Check API and HTTPKVDB readiness",
+  response: z.object({
+    ok: z.boolean(),
+    service: z.string(),
+    framework: z.string(),
+    httpkvdb: z.object({ ok: z.boolean(), status: z.number().optional(), error: z.string().optional() }),
+  }),
+}, health);
+
+registerRoute({
+  method: "post",
+  path: "/api/v1/auth/register",
+  tags: ["auth"],
+  summary: "Register a user",
+  body: RegisterBody,
+  status: 201,
+  response: z.object({ user: PublicUser }),
+}, register);
+
+registerRoute({
+  method: "post",
+  path: "/api/v1/auth/login",
+  tags: ["auth"],
+  summary: "Log in and create a session",
+  body: LoginBody,
+  response: z.object({ token: z.string(), user: PublicUser }),
+}, login);
+
+registerRoute({
+  method: "post",
+  path: "/api/v1/auth/logout",
+  tags: ["auth"],
+  summary: "Delete current session",
+  response: z.object({ ok: z.boolean() }),
+}, logout);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/session",
+  tags: ["auth"],
+  summary: "Read current session user",
+  response: z.object({ user: PublicUser }),
+}, getSession);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/users",
+  tags: ["users"],
+  summary: "List users",
+  response: z.object({ users: z.array(PublicUser) }),
+}, listUsers);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/users/{id}",
+  tags: ["users"],
+  summary: "Get user by id",
+  params: IdParam,
+  response: z.object({ user: PublicUser }),
+}, getUser);
+
+registerRoute({
+  method: "put",
+  path: "/api/v1/users/{id}",
+  tags: ["users"],
+  summary: "Update current user",
+  params: IdParam,
+  body: UpdateUserBody,
+  response: z.object({ user: PublicUser }),
+}, updateUser);
+
+registerRoute({
+  method: "delete",
+  path: "/api/v1/users/{id}",
+  tags: ["users"],
+  summary: "Delete current user",
+  params: IdParam,
+  status: 204,
+}, deleteUser);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/articles",
+  tags: ["articles"],
+  summary: "List articles",
+  response: z.object({ articles: z.array(Article) }),
+}, listArticles);
+
+registerRoute({
+  method: "post",
+  path: "/api/v1/articles",
+  tags: ["articles"],
+  summary: "Create article",
+  body: ArticleBody,
+  status: 201,
+  response: z.object({ article: Article }),
+}, createArticle);
+
+registerRoute({
+  method: "get",
+  path: "/api/v1/articles/{id}",
+  tags: ["articles"],
+  summary: "Get article by id",
+  params: IdParam,
+  response: z.object({ article: Article }),
+}, getArticle);
+
+registerRoute({
+  method: "put",
+  path: "/api/v1/articles/{id}",
+  tags: ["articles"],
+  summary: "Update article",
+  params: IdParam,
+  body: ArticleBody,
+  response: z.object({ article: Article }),
+}, updateArticle);
+
+registerRoute({
+  method: "delete",
+  path: "/api/v1/articles/{id}",
+  tags: ["articles"],
+  summary: "Delete article",
+  params: IdParam,
+  status: 204,
+}, deleteArticle);
+
+app.doc31("/openapi.json", {
+  openapi: "3.1.0",
+  info: {
+    title: "workerd HTTPKVDB Demo API",
+    version: "0.3.0",
+    description: "A raw workerd backend using Hono, Zod, OpenAPI, and HTTPKVDB persistence.",
+  },
+});
+
+app.get("/docs", (c) => c.html(createDocsHtml("/openapi.json", "workerd HTTPKVDB Demo API")));
+
+app.notFound((c) => c.json({ error: "not_found" }, 404));
+
+app.onError((error, c) => {
+  if (error instanceof ApiError) return c.json({ error: error.code }, error.status);
+  console.error("api request failed", error && error.message ? error.message : error);
+  return c.json({ error: "internal_error" }, 500);
+});
 
 export default app;
 
-async function resolveSession(context) {
-  const token = context.bearerToken();
-  if (!token) context.throw(401, "missing_token");
+async function loadKv(c, next) {
+  c.set("kv", createHttpKvdb(c.env));
+  await next();
+}
 
-  const kv = await context.resolve("kv");
+async function requireAuth(c, next) {
+  c.set("auth", await resolveSession(c));
+  await next();
+}
+
+async function resolveSession(c) {
+  const token = bearerToken(c);
+  if (!token) throw new ApiError(401, "missing_token");
+
+  const kv = c.get("kv");
   const session = await kv.getJson(keySession(token));
-  if (!session) context.throw(401, "invalid_token");
+  if (!session) throw new ApiError(401, "invalid_token");
 
   const user = await kv.getJson(keyUser(session.user_id));
-  if (!user) context.throw(401, "invalid_session_user");
+  if (!user) throw new ApiError(401, "invalid_session_user");
 
   return { token, session, user };
 }
 
-async function health(context) {
-  const ready = await context.get("kv").ready();
-  return context.json({ ok: true, service: "api", framework: "edge-mini", httpkvdb: ready });
+async function health(c) {
+  const ready = await c.get("kv").ready();
+  return c.json({ ok: true, service: "api", framework: "hono-zod-openapi", httpkvdb: ready }, 200);
 }
 
-async function register(context) {
-  const kv = context.get("kv");
-  const input = await context.bindJson(RegisterBody);
+async function register(c) {
+  const kv = c.get("kv");
+  const input = c.req.valid("json");
   const now = new Date().toISOString();
   const email = input.email.toLowerCase();
   const name = input.name;
@@ -100,7 +273,7 @@ async function register(context) {
 
   const emailIndexKey = keyEmail(email);
   const existing = await kv.getJson(emailIndexKey);
-  if (existing) context.throw(409, "email_exists");
+  if (existing) throw new ApiError(409, "email_exists");
 
   const user = {
     id: createId("u"),
@@ -121,20 +294,20 @@ async function register(context) {
     putOp(keyUsersList(), uniqueList(users)),
   ]);
 
-  return context.json({ user: publicUser(user) }, 201);
+  return c.json({ user: publicUser(user) }, 201);
 }
 
-async function login(context) {
-  const kv = context.get("kv");
-  const input = await context.bindJson(LoginBody);
+async function login(c) {
+  const kv = c.get("kv");
+  const input = c.req.valid("json");
   const email = input.email.toLowerCase();
   const passwordMd5 = md5(String(input.password || ""));
   const index = email ? await kv.getJson(keyEmail(email)) : null;
-  if (!index) context.throw(401, "invalid_credentials");
+  if (!index) throw new ApiError(401, "invalid_credentials");
 
   const user = await kv.getJson(keyUser(index.user_id));
   if (!user || user.password_md5 !== passwordMd5) {
-    context.throw(401, "invalid_credentials");
+    throw new ApiError(401, "invalid_credentials");
   }
 
   const token = createToken();
@@ -144,42 +317,42 @@ async function login(context) {
     created_at: new Date().toISOString(),
   };
   await kv.putJson(keySession(token), session);
-  return context.json({ token, user: publicUser(user) });
+  return c.json({ token, user: publicUser(user) }, 200);
 }
 
-async function logout(context) {
-  await context.get("kv").delete(keySession(context.get("auth").token), { missingOk: true });
-  return context.json({ ok: true });
+async function logout(c) {
+  await c.get("kv").delete(keySession(c.get("auth").token), { missingOk: true });
+  return c.json({ ok: true }, 200);
 }
 
-async function getSession(context) {
-  return context.json({ user: publicUser(context.get("auth").user) });
+async function getSession(c) {
+  return c.json({ user: publicUser(c.get("auth").user) }, 200);
 }
 
-async function listUsers(context) {
-  const kv = context.get("kv");
+async function listUsers(c) {
+  const kv = c.get("kv");
   const ids = await readIdList(kv, keyUsersList());
   const users = await Promise.all(ids.map((id) => kv.getJson(keyUser(id))));
-  return context.json({ users: users.filter(Boolean).map(publicUser) });
+  return c.json({ users: users.filter(Boolean).map(publicUser) }, 200);
 }
 
-async function getUser(context) {
-  const kv = context.get("kv");
-  const id = context.param("id");
+async function getUser(c) {
+  const kv = c.get("kv");
+  const { id } = c.req.valid("param");
   const user = await kv.getJson(keyUser(id));
-  if (!user) context.throw(404, "user_not_found");
-  return context.json({ user: publicUser(user) });
+  if (!user) throw new ApiError(404, "user_not_found");
+  return c.json({ user: publicUser(user) }, 200);
 }
 
-async function updateUser(context) {
-  const kv = context.get("kv");
-  const input = await context.bindJson(UpdateUserBody);
-  const id = context.param("id");
-  const auth = context.get("auth");
-  if (auth.user.id !== id) context.throw(403, "only_self_update_allowed");
+async function updateUser(c) {
+  const kv = c.get("kv");
+  const input = c.req.valid("json");
+  const { id } = c.req.valid("param");
+  const auth = c.get("auth");
+  if (auth.user.id !== id) throw new ApiError(403, "only_self_update_allowed");
 
   const user = await kv.getJson(keyUser(id));
-  if (!user) context.throw(404, "user_not_found");
+  if (!user) throw new ApiError(404, "user_not_found");
 
   const now = new Date().toISOString();
   const next = { ...user, updated_at: now };
@@ -193,27 +366,27 @@ async function updateUser(context) {
     const newEmail = input.email.toLowerCase();
     if (newEmail !== user.email) {
       const newIndex = await kv.getJson(keyEmail(newEmail));
-      if (newIndex && newIndex.user_id !== id) context.throw(409, "email_exists");
+      if (newIndex && newIndex.user_id !== id) throw new ApiError(409, "email_exists");
       ops.push(deleteOp(keyEmail(user.email)));
       ops.push(putOp(keyEmail(newEmail), { user_id: id }));
       next.email = newEmail;
     }
   }
 
-  if (!next.name) context.throw(400, "name_required");
+  if (!next.name) throw new ApiError(400, "name_required");
   ops.unshift(putOp(keyUser(id), next));
   await kv.transaction(ops);
-  return context.json({ user: publicUser(next) });
+  return c.json({ user: publicUser(next) }, 200);
 }
 
-async function deleteUser(context) {
-  const kv = context.get("kv");
-  const id = context.param("id");
-  const auth = context.get("auth");
-  if (auth.user.id !== id) context.throw(403, "only_self_delete_allowed");
+async function deleteUser(c) {
+  const kv = c.get("kv");
+  const { id } = c.req.valid("param");
+  const auth = c.get("auth");
+  if (auth.user.id !== id) throw new ApiError(403, "only_self_delete_allowed");
 
   const user = await kv.getJson(keyUser(id));
-  if (!user) context.throw(404, "user_not_found");
+  if (!user) throw new ApiError(404, "user_not_found");
 
   const users = (await readIdList(kv, keyUsersList())).filter((value) => value !== id);
   await kv.transaction([
@@ -222,13 +395,13 @@ async function deleteUser(context) {
     deleteOp(keySession(auth.token)),
     putOp(keyUsersList(), users),
   ]);
-  return context.noContent();
+  return c.body(null, 204);
 }
 
-async function createArticle(context) {
-  const kv = context.get("kv");
-  const input = await context.bindJson(ArticleBody);
-  const auth = context.get("auth");
+async function createArticle(c) {
+  const kv = c.get("kv");
+  const input = c.req.valid("json");
+  const auth = c.get("auth");
   const title = input.title;
   const body = input.body;
 
@@ -250,37 +423,37 @@ async function createArticle(context) {
     putOp(keyArticlesList(), uniqueList(articles)),
   ]);
 
-  return context.json({ article: withAuthor(article, auth.user) }, 201);
+  return c.json({ article: withAuthor(article, auth.user) }, 201);
 }
 
-async function listArticles(context) {
-  const kv = context.get("kv");
+async function listArticles(c) {
+  const kv = c.get("kv");
   const ids = await readIdList(kv, keyArticlesList());
   const articles = (await Promise.all(ids.map((id) => kv.getJson(keyArticle(id))))).filter(Boolean);
   const users = new Map();
   for (const article of articles) {
     if (!users.has(article.author_id)) users.set(article.author_id, await kv.getJson(keyUser(article.author_id)));
   }
-  return context.json({ articles: articles.map((article) => withAuthor(article, users.get(article.author_id))) });
+  return c.json({ articles: articles.map((article) => withAuthor(article, users.get(article.author_id))) }, 200);
 }
 
-async function getArticle(context) {
-  const kv = context.get("kv");
-  const id = context.param("id");
+async function getArticle(c) {
+  const kv = c.get("kv");
+  const { id } = c.req.valid("param");
   const article = await kv.getJson(keyArticle(id));
-  if (!article) context.throw(404, "article_not_found");
+  if (!article) throw new ApiError(404, "article_not_found");
   const author = await kv.getJson(keyUser(article.author_id));
-  return context.json({ article: withAuthor(article, author) });
+  return c.json({ article: withAuthor(article, author) }, 200);
 }
 
-async function updateArticle(context) {
-  const kv = context.get("kv");
-  const input = await context.bindJson(ArticleBody);
-  const id = context.param("id");
-  const auth = context.get("auth");
+async function updateArticle(c) {
+  const kv = c.get("kv");
+  const input = c.req.valid("json");
+  const { id } = c.req.valid("param");
+  const auth = c.get("auth");
   const article = await kv.getJson(keyArticle(id));
-  if (!article) context.throw(404, "article_not_found");
-  if (article.author_id !== auth.user.id) context.throw(403, "only_author_update_allowed");
+  if (!article) throw new ApiError(404, "article_not_found");
+  if (article.author_id !== auth.user.id) throw new ApiError(403, "only_author_update_allowed");
 
   const next = {
     ...article,
@@ -288,26 +461,134 @@ async function updateArticle(context) {
     body: input.body,
     updated_at: new Date().toISOString(),
   };
-  if (!next.title || !next.body) context.throw(400, "title_body_required");
+  if (!next.title || !next.body) throw new ApiError(400, "title_body_required");
 
   await kv.putJson(keyArticle(id), next);
-  return context.json({ article: withAuthor(next, auth.user) });
+  return c.json({ article: withAuthor(next, auth.user) }, 200);
 }
 
-async function deleteArticle(context) {
-  const kv = context.get("kv");
-  const id = context.param("id");
-  const auth = context.get("auth");
+async function deleteArticle(c) {
+  const kv = c.get("kv");
+  const { id } = c.req.valid("param");
+  const auth = c.get("auth");
   const article = await kv.getJson(keyArticle(id));
-  if (!article) context.throw(404, "article_not_found");
-  if (article.author_id !== auth.user.id) context.throw(403, "only_author_delete_allowed");
+  if (!article) throw new ApiError(404, "article_not_found");
+  if (article.author_id !== auth.user.id) throw new ApiError(403, "only_author_delete_allowed");
 
   const articles = (await readIdList(kv, keyArticlesList())).filter((value) => value !== id);
   await kv.transaction([
     deleteOp(keyArticle(id)),
     putOp(keyArticlesList(), articles),
   ]);
-  return context.noContent();
+  return c.body(null, 204);
+}
+
+function registerRoute(options, handler) {
+  const route = createRoute({
+    method: options.method,
+    path: options.path,
+    tags: options.tags,
+    summary: options.summary,
+    request: {
+      params: options.params,
+      body: options.body ? {
+        required: true,
+        content: { "application/json": { schema: options.body } },
+      } : undefined,
+    },
+    responses: responseSpec(options.response, options.status || 200),
+  });
+  app.openapi(route, handler);
+}
+
+function responseSpec(schema, status) {
+  const responses = {
+    400: jsonResponse(ErrorResponse, "Bad Request"),
+    401: jsonResponse(ErrorResponse, "Unauthorized"),
+    403: jsonResponse(ErrorResponse, "Forbidden"),
+    404: jsonResponse(ErrorResponse, "Not Found"),
+    409: jsonResponse(ErrorResponse, "Conflict"),
+    422: jsonResponse(ErrorResponse, "Validation Error"),
+    500: jsonResponse(ErrorResponse, "Internal Server Error"),
+  };
+  responses[status] = status === 204 ? { description: "No Content" } : jsonResponse(schema || z.object({ ok: z.boolean() }), "OK");
+  return responses;
+}
+
+function jsonResponse(schema, description) {
+  return { content: { "application/json": { schema } }, description };
+}
+
+class ApiError extends Error {
+  constructor(status, code) {
+    super(code);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function bearerToken(c) {
+  const authorization = c.req.header("authorization") || "";
+  return authorization.toLowerCase().startsWith("bearer ") ? authorization.slice(7).trim() : "";
+}
+
+function formatZodErrors(error) {
+  return error.issues.map((issue) => ({
+    path: issue.path.length ? `$.${issue.path.join(".")}` : "$",
+    code: issue.code,
+  }));
+}
+
+function createDocsHtml(openApiPath, title) {
+  return `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>${escapeHtml(title)} Docs</title>
+    <style>
+      body { margin: 0; font-family: system-ui, sans-serif; background: #f8fafc; color: #111827; }
+      main { max-width: 1120px; margin: 0 auto; padding: 32px 20px; }
+      h1 { margin: 0 0 8px; font-size: 28px; }
+      .meta { color: #4b5563; margin-bottom: 24px; }
+      .route { background: #fff; border: 1px solid #e5e7eb; border-radius: 8px; padding: 16px; margin: 12px 0; }
+      .method { display: inline-block; min-width: 64px; font-weight: 700; color: #0f766e; }
+      code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      pre { overflow: auto; background: #111827; color: #e5e7eb; padding: 16px; border-radius: 8px; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>${escapeHtml(title)}</h1>
+      <div class="meta">OpenAPI: <code>${escapeHtml(openApiPath)}</code></div>
+      <div id="routes"></div>
+      <h2>Raw OpenAPI</h2>
+      <pre id="raw">loading</pre>
+    </main>
+    <script>
+      fetch(${JSON.stringify(openApiPath)}).then((response) => response.json()).then((doc) => {
+        document.querySelector("#raw").textContent = JSON.stringify(doc, null, 2);
+        document.querySelector("#routes").innerHTML = Object.entries(doc.paths).map(([path, methods]) => {
+          return Object.entries(methods).map(([method, operation]) => {
+            const summary = operation.summary ? " - " + operation.summary : "";
+            return "<div class='route'><span class='method'>" + method.toUpperCase() + "</span><code>" + path + "</code>" + summary + "</div>";
+          }).join("");
+        }).join("");
+      });
+    </script>
+  </body>
+</html>`;
+}
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#039;",
+  })[char]);
 }
 
 async function readIdList(kv, key) {

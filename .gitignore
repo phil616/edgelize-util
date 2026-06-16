@@ -1,9 +1,20 @@
+# Runtime binaries and generated output
+workerd
+dist/
+
+# Dependencies
+node_modules/
+
+# Local secrets and environment files
+.env
+*.env
+
+# Local logs and temporary state
 .workerd-*.log
 .httpkvdb-*.log
 .tmp-httpkvdb/
 .httpkvdb-userspace.json
+
+# Local editor/index metadata
 .codegraph/
 .cursor/
-.env
-*.env
-workerd

@@ -13,4 +13,6 @@ set -a
 . ./.httpkvdb.env
 set +a
 
+npm run build
+
 exec ./workerd serve config.capnp
