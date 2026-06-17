@@ -8,13 +8,43 @@ node_modules/
 # Local secrets and environment files
 .env
 *.env
+.env.*
+!.env.example
+!.env.*.example
 
-# Local logs and temporary state
+# Local logs, temporary state, and generated test artifacts
+tmp/
+.tmp/
+temp/
 .workerd-*.log
+.workerd*.log
 .httpkvdb-*.log
 .tmp-httpkvdb/
 .httpkvdb-userspace.json
+*.log
+*.pid
+
+# Generated audio / binary outputs
+*.wav
+*.mp3
+*.ogg
+*.opus
+*.pcm
+*.raw
+*.bin
 
 # Local editor/index metadata
 .codegraph/
 .cursor/
+.vscode/
+.idea/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+
+proj-doc.md/

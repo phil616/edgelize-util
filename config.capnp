@@ -15,10 +15,6 @@ const apiWorker :Workerd.Worker = (
   ],
   compatibilityDate = "2026-06-15",
   bindings = [
-    (name = "HTTPKVDB_URL", fromEnvironment = "HTTPKVDB_URL"),
     (name = "APIKEY", fromEnvironment = "APIKEY"),
-    (name = "USERSPACE", fromEnvironment = "USERSPACE"),
-    (name = "HTTPKVDB_API_KEY", fromEnvironment = "HTTPKVDB_API_KEY"),
-    (name = "HTTPKVDB_USERSPACE", fromEnvironment = "HTTPKVDB_USERSPACE"),
   ],
 );

@@ -1,7 +1,7 @@
 {
   "name": "edgelize-app",
   "version": "1.0.0",
-  "description": "一个基于 `workerd` 边缘运行时的原始演示应用。前端为纯 HTML/CSS/JS，与后端分离运行。所有后端业务逻辑均以边缘风格的 JavaScript 运行在 `workerd` 中。",
+  "description": "基于 workerd 的火山引擎语音 MCP 服务。",
   "main": "dist/api.mjs",
   "directories": {
     "doc": "docs"
@@ -24,10 +24,7 @@
   },
   "homepage": "https://github.com/phil616/edgelize-util#readme",
   "dependencies": {
-    "@hono/zod-openapi": "^1.4.0",
-    "@hono/zod-validator": "^0.8.0",
-    "hono": "^4.12.25",
-    "zod": "^4.4.3"
+    "hono": "^4.12.25"
   },
   "devDependencies": {
     "esbuild": "^0.28.1"
